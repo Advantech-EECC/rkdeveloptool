@@ -1,0 +1,101 @@
+# Builds rkdeveloptool for Linux x86_64 and arm64.
+#
+# Pull requests and manual runs only build; the packages are kept as workflow
+# artifacts. Pushing a tag vX.Y also publishes a GitHub release. The tag must
+# match the version in configure.ac, which is what `rkdeveloptool -v` prints.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Built on an older release so the binary also runs on older distributions
+    container: ubuntu:22.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches configure.ac
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^AC_INIT(\[[^]]*\], *\([^,]*\),.*/\1/p' configure.ac)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in configure.ac"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            dh-autoreconf g++ libudev-dev libusb-1.0-0-dev make pkg-config
+
+      - name: Build
+        run: |
+          ./autogen.sh
+          ./configure
+          make -j"$(nproc)"
+
+      - name: Package
+        run: |
+          version=$(./rkdeveloptool -v | awk '{print $NF}' | tr -d '\r')
+          name="rkdeveloptool-$version-linux-$ARCH"
+          mkdir -p "dist/$name"
+          install -m 755 -s rkdeveloptool "dist/$name/"
+          install -m 644 99-rk-rockusb.rules license.txt Readme.txt "dist/$name/"
+          tar -C dist --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
+          tar -tzvf "dist/$name.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rkdeveloptool-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "rkdeveloptool ${GITHUB_REF_NAME#v}" -- *.tar.gz SHA256SUMS
