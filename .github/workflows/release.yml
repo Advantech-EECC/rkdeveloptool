@@ -1,8 +1,11 @@
-# Builds rkdeveloptool for Linux x86_64 and arm64.
+# Builds rkdeveloptool for Linux x86_64 and arm64 as .tar.gz, .deb and .rpm.
 #
 # Pull requests and manual runs only build; the packages are kept as workflow
 # artifacts. Pushing a tag vX.Y also publishes a GitHub release. The tag must
 # match the version in configure.ac, which is what `rkdeveloptool -v` prints.
+#
+# A manual run with an existing tag builds the source of that tag with the
+# current packaging and replaces the files of its release.
 name: Release
 
 on:
@@ -10,9 +13,18 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag whose release files to rebuild (empty = only build)
+        required: false
+        type: string
 
 permissions:
   contents: read
+
+env:
+  # Empty unless this run publishes
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   build:
@@ -31,19 +43,25 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the workflow and packaging
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Check out the source to build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          path: src
+          persist-credentials: false
+
       - name: Check that the tag matches configure.ac
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         run: |
-          version=$(sed -n 's/^AC_INIT(\[[^]]*\], *\([^,]*\),.*/\1/p' configure.ac)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in configure.ac"
+          version=$(sed -n 's/^AC_INIT(\[[^]]*\], *\([^,]*\),.*/\1/p' src/configure.ac)
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::Tag $RELEASE_TAG does not match version $version in configure.ac"
             exit 1
           fi
 
@@ -51,9 +69,10 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            dh-autoreconf g++ libudev-dev libusb-1.0-0-dev make pkg-config
+            dh-autoreconf dpkg-dev g++ libudev-dev libusb-1.0-0-dev make pkg-config rpm
 
       - name: Build
+        working-directory: src
         run: |
           ./autogen.sh
           ./configure
@@ -61,24 +80,46 @@ jobs:
 
       - name: Package
         run: |
-          version=$(./rkdeveloptool -v | awk '{print $NF}' | tr -d '\r')
-          name="rkdeveloptool-$version-linux-$ARCH"
-          mkdir -p "dist/$name"
-          install -m 755 -s rkdeveloptool "dist/$name/"
-          install -m 644 99-rk-rockusb.rules license.txt Readme.txt "dist/$name/"
-          tar -C dist --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
-          tar -tzvf "dist/$name.tar.gz"
+          packaging/build-packages.sh src dist
+          ls -l dist
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rkdeveloptool-linux-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
+
+  install-test:
+    name: Install (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'ubuntu:22.04', 'almalinux:9', 'fedora:latest']
+        arch: [x86_64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rkdeveloptool-linux-${{ matrix.arch }}
+
+      - name: Install the package and run it
+        run: |
+          if command -v apt-get; then
+            apt-get update
+            apt-get install -y --no-install-recommends ./*.deb
+          else
+            dnf install -y ./*.rpm
+          fi
+          rkdeveloptool -v
+          test -f /usr/lib/udev/rules.d/99-rk-rockusb.rules
 
   release:
     name: Publish release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    if: github.event_name != 'pull_request' && (inputs.tag || github.ref_type == 'tag')
+    needs: [build, install-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -89,13 +130,18 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Create the release
+      - name: Create the release or replace its files
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
           cat SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "rkdeveloptool ${GITHUB_REF_NAME#v}" -- *.tar.gz SHA256SUMS
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --clobber -- *
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+              --title "rkdeveloptool ${RELEASE_TAG#v}" -- *
+          fi
