@@ -1837,14 +1837,16 @@ bool upgrade_loader(STRUCT_RKDEVICE_DESC &dev, char *szLoader)
 	int iRet;
 	unsigned int i;
 	signed char index;
-	USHORT usFlashDataSec, usFlashBootSec, usFlashHeadSec;
-	DWORD dwLoaderSize, dwLoaderDataSize, dwLoaderHeadSize, dwDelay, dwSectorNum;
+	USHORT usFlashDataSec, usFlashBootSec, usFlashHeadSec, usFlashBoostSec = 0;
+	DWORD dwLoaderSize, dwLoaderDataSize, dwLoaderHeadSize, dwLoaderBoostSize = 0, dwDelay, dwSectorNum;
 	char loaderCodeName[] = "FlashBoot";
 	char loaderDataName[] = "FlashData";
 	char loaderHeadName[] = "FlashHead";
+	char loaderBoostName[] = "FlashBoost";
 	PBYTE loaderCodeBuffer = NULL;
 	PBYTE loaderDataBuffer = NULL;
 	PBYTE loaderHeadBuffer = NULL;
+	PBYTE loaderBoostBuffer = NULL;
 	PBYTE pIDBData = NULL;
 	BYTE capability[8];
 	pImage = new CRKImage(szLoader, bRet);
@@ -1953,13 +1955,35 @@ bool upgrade_loader(STRUCT_RKDEVICE_DESC &dev, char *szLoader)
 				goto Exit_UpgradeLoader;
 			}
 			bNewIDBlock = true;
+
+			/* Optional, e.g. RK3576: the image between the head and FlashData */
+			index = pBoot->GetIndexByName(ENTRYLOADER, loaderBoostName);
+			if (index != -1) {
+				bRet = pBoot->GetEntryProperty(ENTRYLOADER, index, dwLoaderBoostSize, dwDelay);
+				if (!bRet) {
+					if (g_pLogObject) {
+						g_pLogObject->Record("ERROR: %s --> Get LoaderBoost Entry Size failed", __func__);
+					}
+					goto Exit_UpgradeLoader;
+				}
+
+				loaderBoostBuffer = new BYTE[dwLoaderBoostSize];
+				memset(loaderBoostBuffer, 0, dwLoaderBoostSize);
+				if (!pBoot->GetEntryData(ENTRYLOADER, index, loaderBoostBuffer)) {
+					if (g_pLogObject) {
+						g_pLogObject->Record("ERROR: %s --> Get LoaderBoost Data failed", __func__);
+					}
+					goto Exit_UpgradeLoader;
+				}
+			}
 		}
 
 		usFlashDataSec = (ALIGN(dwLoaderDataSize, 2048)) / SECTOR_SIZE;
 		usFlashBootSec = (ALIGN(dwLoaderSize, 2048)) / SECTOR_SIZE;
 		if (bNewIDBlock) {
 			usFlashHeadSec = (ALIGN(dwLoaderHeadSize, 2048)) / SECTOR_SIZE;
-			dwSectorNum = usFlashHeadSec + usFlashDataSec + usFlashBootSec;
+			usFlashBoostSec = (ALIGN(dwLoaderBoostSize, 2048)) / SECTOR_SIZE;
+			dwSectorNum = usFlashHeadSec + usFlashBoostSec + usFlashDataSec + usFlashBootSec;
 		} else
 			dwSectorNum = 4 + usFlashDataSec + usFlashBootSec;
 		pIDBData = new BYTE[dwSectorNum*SECTOR_SIZE];
@@ -1978,6 +2002,10 @@ bool upgrade_loader(STRUCT_RKDEVICE_DESC &dev, char *szLoader)
 				{
 					P_RC4(loaderHeadBuffer+SECTOR_SIZE*i,SECTOR_SIZE);
 				}
+				for (i=0;i<dwLoaderBoostSize/SECTOR_SIZE;i++)
+				{
+					P_RC4(loaderBoostBuffer+SECTOR_SIZE*i,SECTOR_SIZE);
+				}
 				for (i=0;i<dwLoaderDataSize/SECTOR_SIZE;i++)
 				{
 					P_RC4(loaderDataBuffer+SECTOR_SIZE*i,SECTOR_SIZE);
@@ -1988,8 +2016,10 @@ bool upgrade_loader(STRUCT_RKDEVICE_DESC &dev, char *szLoader)
 				}
 			}
 			memcpy(pIDBData, loaderHeadBuffer, dwLoaderHeadSize);
-			memcpy(pIDBData+SECTOR_SIZE*usFlashHeadSec, loaderDataBuffer, dwLoaderDataSize);
-			memcpy(pIDBData+SECTOR_SIZE*(usFlashHeadSec+usFlashDataSec), loaderCodeBuffer, dwLoaderSize);
+			if (loaderBoostBuffer)
+				memcpy(pIDBData+SECTOR_SIZE*usFlashHeadSec, loaderBoostBuffer, dwLoaderBoostSize);
+			memcpy(pIDBData+SECTOR_SIZE*(usFlashHeadSec+usFlashBoostSec), loaderDataBuffer, dwLoaderDataSize);
+			memcpy(pIDBData+SECTOR_SIZE*(usFlashHeadSec+usFlashBoostSec+usFlashDataSec), loaderCodeBuffer, dwLoaderSize);
 		} else {
 			iRet = MakeIDBlockData(loaderDataBuffer, loaderCodeBuffer, pIDBData, usFlashDataSec, usFlashBootSec, dwLoaderDataSize, dwLoaderSize, pBoot->Rc4DisableFlag);
 			if (iRet != 0) {
@@ -2024,6 +2054,8 @@ Exit_UpgradeLoader:
 		delete []loaderDataBuffer;
 	if (loaderHeadBuffer)
 		delete []loaderHeadBuffer;
+	if (loaderBoostBuffer)
+		delete []loaderBoostBuffer;
 	if (pIDBData)
 		delete []pIDBData;
 	return bSuccess;
